@@ -125,6 +125,10 @@ internal class CaptureSession(
     private var appliedPlan: CapturePlan? = null
     private var appliedNoUsablePlan = false
 
+    // Input size of the model the last plan was made for, Mdl pixels; 0 = no model (the plan then keeps captureScale).
+    private var plannedModelWidthMdl = 0
+    private var plannedModelHeightMdl = 0
+
     private val applyGeometryTask = Runnable { guarded("applying the geometry") { applyGeometry() } }
 
     private val hudTick: Runnable =
@@ -389,6 +393,7 @@ internal class CaptureSession(
         // No capture size yet (before the first geometry): applyGeometry's switchModelFor then picks the model, hot flag included.
         val size = currentSize ?: return
         switchModelFor(size, activePipeline)
+        replanIfModelSizeChanged()
     }
 
     private fun publishModelStatus(switcher: ModelSwitcher) {
@@ -453,7 +458,13 @@ internal class CaptureSession(
         val displayPx = displaySizePx()
         val contentWidth = if (contentSizeKnown) contentWidthPx else displayPx.x
         val contentHeight = if (contentSizeKnown) contentHeightPx else displayPx.y
-        val plan = CapturePlanner.plan(displayPx.x, displayPx.y, contentWidth, contentHeight, config.captureScale)
+        // The active model decides how small the capture may be (M-fps T1); no model = unknown size = captureScale.
+        val modelWidthMdl = detector?.inputWidth ?: 0
+        val modelHeightMdl = detector?.inputHeight ?: 0
+        plannedModelWidthMdl = modelWidthMdl
+        plannedModelHeightMdl = modelHeightMdl
+        val plan =
+            CapturePlanner.plan(displayPx.x, displayPx.y, contentWidth, contentHeight, config.captureScale, modelWidthMdl, modelHeightMdl)
         if (plan == null) {
             if (appliedNoUsablePlan) return
             appliedNoUsablePlan = true
@@ -466,7 +477,8 @@ internal class CaptureSession(
         val contentText = if (contentSizeKnown) "${contentWidth}x$contentHeight" else "unknown"
         CaptureLog.log(
             "capture geometry: display ${displayPx.x}x${displayPx.y}, content $contentText, " +
-                "capture ${plan.size.widthImg}x${plan.size.heightImg}, displaySized ${plan.displaySized}",
+                "capture ${plan.size.widthImg}x${plan.size.heightImg}, displaySized ${plan.displaySized}, " +
+                "model ${modelWidthMdl}x$modelHeightMdl",
             null,
         )
         if (plan.size != currentSize) {
@@ -484,6 +496,18 @@ internal class CaptureSession(
         activePipeline.setDisplaySizePx(displayPx.x, displayPx.y)
         activePipeline.setExpectedSize(plan.size)
         activePipeline.setDisplaySized(plan.displaySized)
+        replanIfModelSizeChanged()
+    }
+
+    /**
+     * Capture thread. The capture size depends on the input size of the running model, which can change when the
+     * orientation's model is loaded or the thermal policy swaps it: plan again once with the new model size. The second
+     * pass finds the same model and ends there.
+     */
+    private fun replanIfModelSizeChanged() {
+        if ((detector?.inputWidth ?: 0) != plannedModelWidthMdl || (detector?.inputHeight ?: 0) != plannedModelHeightMdl) {
+            applyGeometry()
+        }
     }
 
     /** Size of the display in its current rotation, pixels; (0, 0) when it cannot be read (the planner declines). */

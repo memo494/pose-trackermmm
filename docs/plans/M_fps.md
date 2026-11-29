@@ -17,3 +17,9 @@
 | T2 | Instant confirm: a new track whose birth detection score ≥ `trackInstantConfirmScore` (new `TrackerConfig` field with bounds + validation, default 0.6) is confirmed at once; lower scores keep `trackConfirmHits` | `core/tracking/Tracker.kt`, `TrackerConfig.kt` | tracker: high-score detection is CONFIRMED on frame 1; low-score one is TENTATIVE until 3 hits; config bounds rejected | existing tracker scenarios and Metrics thresholds unchanged | S |
 
 Then push and PR (owner merges). Not in scope: pipelining copy/inference (thread table change), NPU.
+
+## Outcome (2026-11-29)
+- T1 done (8778dfc): verify PASS, +9 @Test (2316).
+- T2 dropped by the lead: with the 0.6 default, 33 existing tests fail, among them S9 "short false positives show
+  nothing" — a high-score false positive of 1–2 frames would be drawn. The gain is only (trackConfirmHits − 1) frame
+  intervals (~33 ms at 60 fps), so it does not pay for losing false-positive protection. Patch kept outside the repo.

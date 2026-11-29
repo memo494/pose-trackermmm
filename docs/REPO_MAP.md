@@ -30,10 +30,13 @@ Package root: `com.memo494.posetracker`. `applicationId` = `com.memo494.posetrac
 ## Build & tooling
 - `gradle/libs.versions.toml` — pinned versions (PROTECTED). `settings.gradle.kts` — module list.
 - `scripts/cloud-setup.sh` — installs the Android SDK (paste into the env Setup script, BUILD_PLAN §1.3).
-- `scripts/verify.sh` — `spotlessCheck test lint assembleDebug`, short summary, retries proxy 429s.
+- `scripts/verify.sh` — `spotlessCheck test lint assembleDebug`, then `scripts/check-release-signing.sh`, short summary, retries proxy 429s.
+- `scripts/check-release-signing.sh` — release-signing gate: static check, fail-loud without secrets, throwaway-key sign + AAB.
 - `scripts/ci-status.sh` — polls GitHub Actions for the current branch.
 - `.github/workflows/android.yml` — CI; `export-model.yml` — manual model export; with `sizes` and a
   `publish_tag` that starts with `models` it only publishes the files to that pre-release (the 640 model to import).
+  `android.yml` publishes signed release APK + AAB to a dated release then `latest` on `main`, and a per-PR `beta-pr-<number>` pre-release.
+- `docs/RELEASE_SIGNING.md` — upload-key setup: the four GitHub Secrets and how to generate the key.
 - `signing/debug.keystore` — committed debug key (PROTECTED). `model/` — exported models (PROTECTED).
 - `app/build.gradle.kts` — `stage<Variant>ModelAssets`: sha256 check of `model/` against `model_info.json`,
   then the `.tflite` files and `model_info.json` become APK assets.

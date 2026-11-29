@@ -910,12 +910,21 @@ Agents may not loosen asserted thresholds (protected files).
 - `concurrency: cancel-in-progress`, path filters (skip docs-only changes).
 - `actions/setup-java` 17, `gradle/actions/setup-gradle` (cache), `gradle/actions/wrapper-validation`.
   The Android SDK is preinstalled on `ubuntu-latest`.
-- `./gradlew spotlessCheck test lint assembleDebug`.
+- `./gradlew spotlessCheck test lint assembleDebug`, then `scripts/check-release-signing.sh`
+  (release build fails loudly without secrets; with a throwaway key it must sign with that
+  key, not the debug key, and produce an AAB).
 - **Signing:** the debug build uses `signing/debug.keystore`, committed on purpose. It is a debug-only key
-  in a private repo, never used for release; it makes every APK install over the previous one and needs no
-  secrets setup. A real release key (later) goes in GitHub Secrets and is never committed.
+  in a private repo, never used for release; it makes every debug APK install over the previous one and needs no
+  secrets setup. Release builds are signed with the upload key from GitHub Secrets
+  (`RELEASE_KEYSTORE_BASE64` + `RELEASE_KEYSTORE_PASSWORD` / `RELEASE_KEY_ALIAS` /
+  `RELEASE_KEY_PASSWORD`, see `docs/RELEASE_SIGNING.md`); the keystore is never committed. Without
+  those secrets a release build fails with "Release signing is not configured" — it never
+  falls back to debug signing.
 - `versionCode` = run number; HUD shows version + git SHA.
-- On `main`: publish the APK to a rolling GitHub Release **`latest`** → one stable download link for the phone.
+- On `main`: publish the signed release APK + AAB to a dated GitHub Release (`build-YYYYMMDD-<run>`)
+  first, then move the rolling **`latest`** release to the same files → one stable download link
+  for the phone, and the artifacts are never gone while `latest` is replaced. On PRs (same repo
+  only): publish the signed release APK to a per-PR pre-release **`beta-pr-<number>`**.
 - Test summary posted as PR comment. Builds confirmed working on the phone are tagged `ok-YYYYMMDD-n` for rollback.
 - Budget: private-repo free tier ≈ 2,000 min/month ≈ 200 builds; the rules above keep usage low.
 

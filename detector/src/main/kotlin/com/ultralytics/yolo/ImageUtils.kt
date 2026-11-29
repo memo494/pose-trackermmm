@@ -59,6 +59,36 @@ object ImageUtils {
         rotationDegrees: Int? = null,
         centerCrop: Boolean = false,
         stretch: Boolean = false
+    ): Bitmap =
+        prepareBitmapForModel(
+            bitmap,
+            targetBitmap,
+            rotateForCamera,
+            isLandscape,
+            isFrontCamera,
+            rotationDegrees,
+            centerCrop,
+            stretch,
+            Canvas(targetBitmap)
+        )
+
+    /**
+     * Allocation-free form of [prepareBitmapForModel] for the per-frame path: draws with the
+     * caller's [canvas] (bound once to [targetBitmap]) instead of allocating a new `Canvas` per
+     * frame. The canvas is left in its restored state after the call, so the same instance can be
+     * reused for the next frame as long as [targetBitmap] is the same bitmap.
+     */
+    @JvmStatic
+    fun prepareBitmapForModel(
+        bitmap: Bitmap,
+        targetBitmap: Bitmap,
+        rotateForCamera: Boolean,
+        isLandscape: Boolean,
+        isFrontCamera: Boolean,
+        rotationDegrees: Int? = null,
+        centerCrop: Boolean = false,
+        stretch: Boolean = false,
+        canvas: Canvas
     ): Bitmap {
         val degrees = cameraRotationDegrees(rotateForCamera, isLandscape, isFrontCamera, rotationDegrees)
         val isRotated = degrees % 180 != 0
@@ -69,7 +99,7 @@ object ImageUtils {
         val transform = letterboxTransform(orientedWidth, orientedHeight, targetWidth, targetHeight, centerCrop)
             ?: return targetBitmap
 
-        Canvas(targetBitmap).apply {
+        canvas.apply {
             save()
             if (stretch) {
                 // Fill the target on each axis; the bitmap is scaled before rotation, so swap targets when rotated.

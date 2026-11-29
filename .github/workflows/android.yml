@@ -11,13 +11,16 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Least privilege by default; each job adds only what it needs.
 permissions:
-  contents: write # rolling 'latest' release on main
-  pull-requests: write # test-summary comment
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write # test-summary comment
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,6 +43,11 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: bash scripts/test-count-guard.sh
 
+      - name: Check release signing
+        # Throwaway key only: proves release builds fail loudly without secrets and
+        # sign with the configured key instead of the debug key. Never the real key.
+        run: bash scripts/check-release-signing.sh
+
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
@@ -60,7 +68,7 @@ jobs:
             const body = [
               `### CI ${ok ? '✅ green' : '❌ red'}`,
               '',
-              '- `spotlessCheck test lint assembleDebug`',
+              '- `spotlessCheck test lint assembleDebug` + release-signing gate',
               `- @Test count: ${tests}`,
               '',
               '---',
@@ -73,14 +81,96 @@ jobs:
               body,
             });
 
-      - name: Publish rolling 'latest' release
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+  publish-latest:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # releases only; no PR comments from this job
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/wrapper-validation@v4
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build signed release (APK + AAB)
+        env:
+          RELEASE_KEYSTORE_FILE: ${{ runner.temp }}/release.keystore
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          echo "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" | base64 -d > "${{ runner.temp }}/release.keystore"
+          test -s "${{ runner.temp }}/release.keystore" || { echo "::error::RELEASE_KEYSTORE_BASE64 secret is missing or empty (see docs/RELEASE_SIGNING.md)"; exit 1; }
+          ./gradlew :app:assembleRelease :app:bundleRelease --console=plain --stacktrace
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-release
+          path: |
+            app/build/outputs/apk/release/*.apk
+            app/build/outputs/bundle/release/*.aab
+          if-no-files-found: error
+
+      - name: Publish releases
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          apk="$(ls app/build/outputs/apk/debug/*.apk | head -1)"
+          apk="$(ls app/build/outputs/apk/release/*.apk | head -1)"
+          aab="$(ls app/build/outputs/bundle/release/*.aab | head -1)"
+          tag="build-$(date -u +%Y%m%d)-${GITHUB_RUN_NUMBER}"
+          notes="Signed release build from main @ ${GITHUB_SHA::7} (run ${GITHUB_RUN_NUMBER})."
+          # Dated release first, so the artifacts always exist somewhere even while
+          # 'latest' is being replaced (no window with no release at all).
+          gh release create "$tag" "$apk" "$aab" \
+            --title "Build $tag" --notes "$notes" --target "$GITHUB_SHA"
           gh release delete latest --yes --cleanup-tag 2>/dev/null || true
-          gh release create latest "$apk" \
-            --title "latest" \
-            --notes "Rolling debug build from main @ ${GITHUB_SHA::7} (run ${GITHUB_RUN_NUMBER})." \
-            --target "$GITHUB_SHA"
+          gh release create latest "$apk" "$aab" \
+            --title "latest" --notes "$notes See also $tag." --target "$GITHUB_SHA"
+
+  publish-beta:
+    needs: build
+    # Same-repo PRs only: fork PRs have no access to the signing secrets.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # per-PR beta release only
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/wrapper-validation@v4
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build signed beta APK
+        env:
+          RELEASE_KEYSTORE_FILE: ${{ runner.temp }}/release.keystore
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          echo "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" | base64 -d > "${{ runner.temp }}/release.keystore"
+          test -s "${{ runner.temp }}/release.keystore" || { echo "::error::RELEASE_KEYSTORE_BASE64 secret is missing or empty (see docs/RELEASE_SIGNING.md)"; exit 1; }
+          ./gradlew :app:assembleRelease --console=plain --stacktrace
+
+      - name: Publish per-PR beta release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          apk="$(ls app/build/outputs/apk/release/*.apk | head -1)"
+          tag="beta-pr-${PR_NUMBER}"
+          # One release per PR: concurrent PRs no longer overwrite each other's beta,
+          # and the APK is attributable from the tag and the notes.
+          gh release delete "$tag" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$tag" "$apk" --prerelease \
+            --title "beta (PR #${PR_NUMBER})" \
+            --notes "Pre-release APK for PR #${PR_NUMBER} @ ${HEAD_SHA::7} (run ${GITHUB_RUN_NUMBER}). Signed with the CI upload key." \
+            --target "$HEAD_SHA"

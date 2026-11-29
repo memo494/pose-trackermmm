@@ -36,6 +36,14 @@ if run_gradle "${TASKS[@]}"; then
   echo "PASS: ${TASKS[*]}"
   apk="$(ls -1 app/build/outputs/apk/debug/*.apk 2>/dev/null | head -1 || true)"
   [ -n "$apk" ] && echo "APK:  $apk"
+  # Release-signing gate (ARCHITECTURE §10, T1): a release build must never be debug-signed.
+  echo "==> bash scripts/check-release-signing.sh"
+  if bash scripts/check-release-signing.sh; then
+    echo "PASS: release signing gate"
+  else
+    echo "FAIL: release signing gate"
+    exit 1
+  fi
   # @Test count guard helper: report the count so callers can compare across commits.
   tcount="$(grep -rhoE '@Test' --include='*.kt' app core detector 2>/dev/null | wc -l | tr -d ' ')"
   echo "@Test count: $tcount"

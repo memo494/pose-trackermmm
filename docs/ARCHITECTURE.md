@@ -127,9 +127,13 @@ Single-app capture mode (`MediaProjectionConfig` for a single window), gallery-v
 - **Known issues to fix (M1):**
   - upstream creates the model on a throwaway executor and runs it on upstream's camera executor; the LiteRT rule is
     create/run/close on one thread (§5);
-  - the vendored decoder **allocates per frame** (`LiteRtModel.kt:198-202`, `PoseEstimator.kt:105-150`), which
-    breaks AGENTS rule 8. Our own code complies from M0b; the decoder is made allocation-free in M1b (plan
-    decision D2; M1 was split in M1a and M1b, §12) and the issue is logged in `third_party/ULTRALYTICS.md` until then.
+  - the vendored decoder **allocated per frame** (`LiteRtModel.kt:198-202`, `PoseEstimator.kt:105-150`), which
+    broke AGENTS rule 8. Our own code complies from M0b; the decoder was made allocation-free in T2 (M1b, plan
+    decision D2; M1 was split in M1a and M1b, §12): pooled `Box`/`Keypoints` slots, a pure float-array NMS, one
+    cached `Canvas` and one letterbox transform per frame, a reused output list in `LiteRtModel.run`. What
+    remains per frame is the LiteRT `readFloat()` output array (no read-into API in LiteRT 2.3.2 — irreducible
+    with the bundled runtime, see `third_party/ULTRALYTICS.md`) and one fresh `YOLOResult`/`Size`; see the
+    change log in `third_party/ULTRALYTICS.md`.
 - **What upstream does not have (our work):** screen capture + overlay, tracking/IDs, smoothing, fading and lock,
   lock, diagnostics, benchmark, thermal policy, tests (upstream has no Android tests).
 - **Sync policy:** no automatic updates. The lead may propose a sync to a newer upstream commit as its own PR.
@@ -287,8 +291,11 @@ Thread-confined: create, `detect` and `close` on the capture thread (a call from
 - **Input:** `CaptureFrame` wraps the reused exact-width RGBA buffer filled by `RowCopy` (§5). Upstream's
   `prepareBitmapForModel` needs an exact-width source, which a raw `ImageReader` plane is not (row stride
   padding) — hence the copy. Upstream's `ImageUtils.toBitmap` (CameraX `ImageProxy`) is not used.
-- **Per-frame allocations:** our adapter allocates nothing per frame; the vendored decoder still does until M1b
-  (§2.1 known issues).
+- **Per-frame allocations:** the decode path allocates nothing per frame in steady state (T2): pooled
+  `Box`/`Keypoints` slots, a pure float-array NMS, one cached `Canvas` and one letterbox transform per frame,
+  a reused output list in `LiteRtModel.run`, and a bulk `get` in `RowCopy` for tight strides. The only
+  remaining per-frame allocations are the LiteRT `readFloat()` output array (no read-into API in LiteRT
+  2.3.2) and one fresh `YOLOResult`/`Size` (§2.1, `third_party/ULTRALYTICS.md`).
 - **Accelerator selection:** create with `Options(Accelerator.GPU)` (GPU only). On `LiteRtException`,
   log it and recreate with `Options(Accelerator.CPU)`; HUD shows `CPU` and the red banner appears.
   (A mixed `Options(GPU, CPU)` can silently run on CPU, which would hide problems.)

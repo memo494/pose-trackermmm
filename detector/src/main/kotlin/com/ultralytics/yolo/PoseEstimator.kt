@@ -9,8 +9,6 @@ import com.memo494.posetracker.core.TrackerConfig
 import com.memo494.posetracker.core.decode.RawDetectDecoder
 import com.memo494.posetracker.core.decode.RawPoseDecoder
 import com.memo494.posetracker.core.modelimport.PoseOutputLayout
-import kotlin.math.max
-import kotlin.math.min
 
 class PoseEstimator(
     context: Context,
@@ -34,6 +32,12 @@ class PoseEstimator(
         private const val END_TO_END_MAX_ROWS = 300 // Ultralytics default max_det for capped end-to-end outputs.
         private const val END_TO_END_CLASS_FEATURE = 5 // Class value column of an end-to-end detect row (x1, y1, x2, y2, score, class).
         private const val CLASS_HALF = 0.5f // Half a class step: a class value is a whole number written as a float.
+        /**
+         * Second-pass confidence threshold of the legacy NMS (W6): the old `nmsPoseDetections`
+         * hardcoded 0.25 here, separate from [confidenceThreshold]. Kept as-is; unifying it with the
+         * first-pass threshold is a behaviour change for another task.
+         */
+        private const val NMS_SECOND_PASS_MIN_SCORE = 0.25f
     }
 
     // Reusable float input for the CompiledModel input buffer.
@@ -64,9 +68,14 @@ class PoseEstimator(
     private var scoreFeature = BOX_CONF_FEATURES - 1
     // End-to-end detect head only: the class value (column 5) whose rows the diagnostics scan counts; -1 = every row.
     private var scanClassValue = -1
-    // One shared, never-changing keypoint list for every detection of a detect-only model (the lists are only read).
-    private val noKeypointsXy: List<Pair<Float, Float>> = List(TrackerConfig.POSE_KEYPOINT_COUNT) { 0f to 0f }
-    private val noKeypointsConf: List<Float> = List(TrackerConfig.POSE_KEYPOINT_COUNT) { 0f }
+    // Pooled per-frame decode state (T2): one Box + Keypoints slot per offered detection, the reused
+    // result lists and the NMS scratch. Steady-state frames allocate nothing here; the pools grow
+    // (doubling) only when a frame offers more detections than every previous frame.
+    private lateinit var decodeScratch: PoseDecodeScratch
+
+    // One Canvas bound to inputBitmap for the per-frame letterbox (T2): prepareBitmapForModel used
+    // to allocate a new Canvas per frame.
+    private lateinit var letterboxCanvas: Canvas
     private lateinit var outputLayout: OutputLayout
 
     // Diagnostics of the last predict (pose-tracker change, see third_party/ULTRALYTICS.md); -1 = not measured yet.
@@ -109,9 +118,11 @@ class PoseEstimator(
             } else {
                 initPose(outputShape, rawLayout, inWidth, inHeight, rawNmsIou)
             }
+            decodeScratch = PoseDecodeScratch(keypointCount, numItemsThreshold)
 
             floatInput = FloatArray(inWidth * inHeight * 3)
             inputBitmap = Bitmap.createBitmap(inWidth, inHeight, Bitmap.Config.ARGB_8888)
+            letterboxCanvas = Canvas(inputBitmap)
             intValues = IntArray(inWidth * inHeight)
         } catch (e: Throwable) {
             rtModel.close()
@@ -209,7 +220,8 @@ class PoseEstimator(
             rotateForCamera = rotateForCamera,
             isLandscape = isLandscape,
             isFrontCamera = isFrontCamera,
-            rotationDegrees = cameraRotationDegrees
+            rotationDegrees = cameraRotationDegrees,
+            canvas = letterboxCanvas
         )
         ImageUtils.copyRgbBitmapToFloatArray(
             inputBitmap,
@@ -222,27 +234,25 @@ class PoseEstimator(
         val flat = rtModel.run(floatInput)[0]
         val inferEnd = System.nanoTime()
         // Decode straight from the flat output - featureValue() handles both layouts without a reshape copy.
-        val rawDetections = postProcessPose(
+        // The letterbox transform is computed once per frame (it used to be rebuilt per point).
+        val transform = ImageUtils.letterboxTransform(origWidth, origHeight, modelInputSize.first, modelInputSize.second)
+        postProcessPose(
             flat = flat,
             numAnchors = numAnchors,
             confidenceThreshold = confidenceThreshold,
             iouThreshold = IOU_THRESHOLD,
             origWidth = origWidth,
-            origHeight = origHeight
+            origHeight = origHeight,
+            transform = transform
         )
 
-        // Apply numItemsThreshold limit
-        val limitedDetections = rawDetections.take(numItemsThreshold)
-
-        val boxes = limitedDetections.map { it.box }
-        val keypointsList = limitedDetections.map { it.keypoints }
-
         val timing = finishTiming(preEnd, inferEnd)
-        // Pack into YOLOResult and return
+        // Pack into YOLOResult and return. boxes/keypointsList are the decode scratch's reused lists
+        // (valid until the next predict); only origShape is a fresh allocation per frame.
         return YOLOResult(
             origShape = com.ultralytics.yolo.Size(origWidth, origHeight),
-            boxes = boxes,
-            keypointsList = keypointsList,
+            boxes = decodeScratch.resultBoxes,
+            keypointsList = decodeScratch.resultKeypoints,
             speed = timing.speedMs,
             fps = timing.fps,
             preMs = timing.preMs,
@@ -252,22 +262,38 @@ class PoseEstimator(
         )
     }
 
+    /**
+     * Decodes the flat output into the decode scratch (T2): the four paths below fill the pooled
+     * slots and finish with NMS (legacy pose) or in order (raw/detect/end-to-end), capped at
+     * [numItemsThreshold]. The results live in [decodeScratch]; nothing is returned and nothing is
+     * allocated per frame.
+     */
     private fun postProcessPose(
         flat: FloatArray,
         numAnchors: Int,
         confidenceThreshold: Float,
         iouThreshold: Float,
         origWidth: Int,
-        origHeight: Int
-    ): List<PoseDetection> {
+        origHeight: Int,
+        transform: ImageUtils.LetterboxTransform?,
+    ) {
         recordRawScoreStats(flat, confidenceThreshold)
-        detectDecoder?.let { return postProcessDetectOnly(it, flat, confidenceThreshold, origWidth, origHeight) }
-        rawDecoder?.let { return postProcessRawPose(it, flat, confidenceThreshold, origWidth, origHeight) }
+        val detect = detectDecoder
+        if (detect != null) {
+            postProcessDetectOnly(detect, flat, confidenceThreshold, origWidth, origHeight, transform)
+            return
+        }
+        val raw = rawDecoder
+        if (raw != null) {
+            postProcessRawPose(raw, flat, confidenceThreshold, origWidth, origHeight, transform)
+            return
+        }
         if (isEndToEnd) {
-            return postProcessEndToEndPose(flat, confidenceThreshold, origWidth, origHeight)
+            postProcessEndToEndPose(flat, confidenceThreshold, origWidth, origHeight, transform)
+            return
         }
 
-        val detections = mutableListOf<PoseDetection>()
+        var offered = 0
 
         for (j in 0 until numAnchors) {
             val rawX = featureValue(flat, 0, j)
@@ -278,61 +304,60 @@ class PoseEstimator(
 
             if (conf < confidenceThreshold) continue
 
-            val outputRect = RectF(
-                rawX - rawW / 2f,
-                rawY - rawH / 2f,
-                rawX + rawW / 2f,
-                rawY + rawH / 2f
-            )
-            val outputIsNormalized = outputCoordinatesAreNormalized(outputRect)
-            val rectF = inputRectFromOutputRect(
-                outputRect,
-                origWidth,
-                origHeight,
-                outputIsNormalized
-            ) ?: continue
-            val normBox = normalizedRectFromInputRect(rectF, origWidth, origHeight)
+            val leftOut = rawX - rawW / 2f
+            val topOut = rawY - rawH / 2f
+            val rightOut = rawX + rawW / 2f
+            val bottomOut = rawY + rawH / 2f
+            val normalized = outputCoordinatesAreNormalized(leftOut, topOut, rightOut, bottomOut)
+            val leftMdl = if (normalized) leftOut * modelInputSize.first else leftOut
+            val topMdl = if (normalized) topOut * modelInputSize.second else topOut
+            val rightMdl = if (normalized) rightOut * modelInputSize.first else rightOut
+            val bottomMdl = if (normalized) bottomOut * modelInputSize.second else bottomOut
+            if (!offerBox(offered, conf, leftMdl, topMdl, rightMdl, bottomMdl, transform, origWidth, origHeight)) continue
 
-            val kpArray = mutableListOf<Pair<Float, Float>>()
-            val kpConfArray = mutableListOf<Float>()
+            val kp = decodeScratch.keypointsSlot(offered)
             for (k in 0 until keypointCount) {
                 val rawKx = featureValue(flat, BOX_CONF_FEATURES + k * 3, j)
                 val rawKy = featureValue(flat, BOX_CONF_FEATURES + k * 3 + 1, j)
                 val kpC = featureValue(flat, BOX_CONF_FEATURES + k * 3 + 2, j)
-
-                val (finalKx, finalKy) = inputPointFromOutputPoint(
-                    rawKx,
-                    rawKy,
-                    origWidth,
-                    origHeight,
-                    outputIsNormalized
-                )
-
-                kpArray.add(finalKx to finalKy)
-                kpConfArray.add(kpC)
+                val xMdl = if (normalized) rawKx * modelInputSize.first else rawKx
+                val yMdl = if (normalized) rawKy * modelInputSize.second else rawKy
+                mapModelPointInto(xMdl, yMdl, transform, origWidth, origHeight, kp.xy, k * 2)
+                kp.xyn[k * 2] = kp.xy[k * 2] / origWidth
+                kp.xyn[k * 2 + 1] = kp.xy[k * 2 + 1] / origHeight
+                kp.conf[k] = kpC
             }
-
-            val xynList = kpArray.map { (fx, fy) ->
-                (fx / origWidth) to (fy / origHeight)
-            }
-            val boxObj = Box(0, labelName(0), conf, rectF, normBox)
-
-            val keypoints = Keypoints(
-                xyn = xynList,
-                xy = kpArray,
-                conf = kpConfArray
-            )
-
-            detections.add(
-                PoseDetection(
-                    box = boxObj,
-                    keypoints = keypoints
-                )
-            )
+            offered++
         }
 
-        val finalDetections = nmsPoseDetections(detections, iouThreshold)
-        return finalDetections
+        decodeScratch.finishWithNms(offered, NMS_SECOND_PASS_MIN_SCORE, iouThreshold, numItemsThreshold)
+    }
+
+    /**
+     * Fills pooled box slot [offered] from model-pixel corners (letterbox inverse, no clamping) and
+     * the normalized box from it, plus the score and class name. Returns `false` when the mapped
+     * box is degenerate (dropped by the caller); the slot is then reused by the next detection.
+     */
+    private fun offerBox(
+        offered: Int,
+        score: Float,
+        leftMdl: Float,
+        topMdl: Float,
+        rightMdl: Float,
+        bottomMdl: Float,
+        transform: ImageUtils.LetterboxTransform?,
+        origWidth: Int,
+        origHeight: Int,
+    ): Boolean {
+        val box = decodeScratch.boxSlot(offered)
+        if (!mapModelRectInto(leftMdl, topMdl, rightMdl, bottomMdl, transform, box.xywh)) return false
+        box.xywhn.left = box.xywh.left / origWidth
+        box.xywhn.top = box.xywh.top / origHeight
+        box.xywhn.right = box.xywh.right / origWidth
+        box.xywhn.bottom = box.xywh.bottom / origHeight
+        box.conf = score
+        box.cls = labelName(0)
+        return true
     }
 
     /**
@@ -345,47 +370,45 @@ class PoseEstimator(
         flat: FloatArray,
         confidenceThreshold: Float,
         origWidth: Int,
-        origHeight: Int
-    ): List<PoseDetection> {
+        origHeight: Int,
+        transform: ImageUtils.LetterboxTransform?,
+    ) {
         val count = decoder.decode(flat, confidenceThreshold)
-        val detections = mutableListOf<PoseDetection>()
+        var offered = 0
         for (i in 0 until count) {
-            val outputRect = RectF(
-                decoder.boxLeftMdl(i),
-                decoder.boxTopMdl(i),
-                decoder.boxRightMdl(i),
-                decoder.boxBottomMdl(i)
-            )
-            val rectF = inputRectFromOutputRect(outputRect, origWidth, origHeight, false) ?: continue
-            val normBox = normalizedRectFromInputRect(rectF, origWidth, origHeight)
-
-            val kpArray = mutableListOf<Pair<Float, Float>>()
-            val kpConfArray = mutableListOf<Float>()
-            for (k in 0 until keypointCount) {
-                kpArray.add(
-                    inputPointFromOutputPoint(
-                        decoder.keypointXMdl(i, k),
-                        decoder.keypointYMdl(i, k),
-                        origWidth,
-                        origHeight,
-                        false
-                    )
+            if (
+                !offerBox(
+                    offered,
+                    decoder.scoreOf(i),
+                    decoder.boxLeftMdl(i),
+                    decoder.boxTopMdl(i),
+                    decoder.boxRightMdl(i),
+                    decoder.boxBottomMdl(i),
+                    transform,
+                    origWidth,
+                    origHeight,
                 )
-                kpConfArray.add(decoder.keypointScore(i, k))
+            ) {
+                continue
             }
-
-            detections.add(
-                PoseDetection(
-                    box = Box(0, labelName(0), decoder.scoreOf(i), rectF, normBox),
-                    keypoints = Keypoints(
-                        xyn = kpArray.map { (fx, fy) -> (fx / origWidth) to (fy / origHeight) },
-                        xy = kpArray,
-                        conf = kpConfArray
-                    )
+            val kp = decodeScratch.keypointsSlot(offered)
+            for (k in 0 until keypointCount) {
+                mapModelPointInto(
+                    decoder.keypointXMdl(i, k),
+                    decoder.keypointYMdl(i, k),
+                    transform,
+                    origWidth,
+                    origHeight,
+                    kp.xy,
+                    k * 2,
                 )
-            )
+                kp.xyn[k * 2] = kp.xy[k * 2] / origWidth
+                kp.xyn[k * 2 + 1] = kp.xy[k * 2 + 1] / origHeight
+                kp.conf[k] = decoder.keypointScore(i, k)
+            }
+            offered++
         }
-        return detections
+        decodeScratch.finishOrdered(offered, numItemsThreshold)
     }
 
     /**
@@ -398,86 +421,71 @@ class PoseEstimator(
         flat: FloatArray,
         confidenceThreshold: Float,
         origWidth: Int,
-        origHeight: Int
-    ): List<PoseDetection> {
+        origHeight: Int,
+        transform: ImageUtils.LetterboxTransform?,
+    ) {
         val count = decoder.decode(flat, confidenceThreshold)
-        val detections = mutableListOf<PoseDetection>()
+        var offered = 0
         for (i in 0 until count) {
-            val outputRect = RectF(
-                decoder.boxLeftMdl(i),
-                decoder.boxTopMdl(i),
-                decoder.boxRightMdl(i),
-                decoder.boxBottomMdl(i)
-            )
-            val rectF = inputRectFromOutputRect(outputRect, origWidth, origHeight, false) ?: continue
-            val normBox = normalizedRectFromInputRect(rectF, origWidth, origHeight)
-            detections.add(
-                PoseDetection(
-                    box = Box(0, labelName(0), decoder.scoreOf(i), rectF, normBox),
-                    keypoints = Keypoints(xyn = noKeypointsXy, xy = noKeypointsXy, conf = noKeypointsConf)
+            if (
+                !offerBox(
+                    offered,
+                    decoder.scoreOf(i),
+                    decoder.boxLeftMdl(i),
+                    decoder.boxTopMdl(i),
+                    decoder.boxRightMdl(i),
+                    decoder.boxBottomMdl(i),
+                    transform,
+                    origWidth,
+                    origHeight,
                 )
-            )
+            ) {
+                continue
+            }
+            decodeScratch.zeroKeypoints(offered)
+            offered++
         }
-        return detections
+        decodeScratch.finishOrdered(offered, numItemsThreshold)
     }
 
     private fun postProcessEndToEndPose(
         flat: FloatArray,
         confidenceThreshold: Float,
         origWidth: Int,
-        origHeight: Int
-    ): List<PoseDetection> {
-        val detections = mutableListOf<PoseDetection>()
-
+        origHeight: Int,
+        transform: ImageUtils.LetterboxTransform?,
+    ) {
+        var offered = 0
         for (j in 0 until numAnchors) {
             val conf = featureValue(flat, 4, j)
             if (conf < confidenceThreshold) continue
 
-            val outputRect = RectF(
-                featureValue(flat, 0, j),
-                featureValue(flat, 1, j),
-                featureValue(flat, 2, j),
-                featureValue(flat, 3, j)
-            )
-            val outputIsNormalized = outputCoordinatesAreNormalized(outputRect)
-            val rectF = inputRectFromOutputRect(
-                outputRect,
-                origWidth,
-                origHeight,
-                outputIsNormalized
-            ) ?: continue
-            val normBox = normalizedRectFromInputRect(rectF, origWidth, origHeight)
+            val leftOut = featureValue(flat, 0, j)
+            val topOut = featureValue(flat, 1, j)
+            val rightOut = featureValue(flat, 2, j)
+            val bottomOut = featureValue(flat, 3, j)
+            val normalized = outputCoordinatesAreNormalized(leftOut, topOut, rightOut, bottomOut)
+            val leftMdl = if (normalized) leftOut * modelInputSize.first else leftOut
+            val topMdl = if (normalized) topOut * modelInputSize.second else topOut
+            val rightMdl = if (normalized) rightOut * modelInputSize.first else rightOut
+            val bottomMdl = if (normalized) bottomOut * modelInputSize.second else bottomOut
+            if (!offerBox(offered, conf, leftMdl, topMdl, rightMdl, bottomMdl, transform, origWidth, origHeight)) continue
 
-            val kpArray = mutableListOf<Pair<Float, Float>>()
-            val kpConfArray = mutableListOf<Float>()
+            val kp = decodeScratch.keypointsSlot(offered)
             for (k in 0 until keypointCount) {
                 val rawKx = featureValue(flat, keypointStart + k * 3, j)
                 val rawKy = featureValue(flat, keypointStart + k * 3 + 1, j)
                 val kpC = featureValue(flat, keypointStart + k * 3 + 2, j)
-                kpArray.add(
-                    inputPointFromOutputPoint(
-                        rawKx,
-                        rawKy,
-                        origWidth,
-                        origHeight,
-                        outputIsNormalized
-                    )
-                )
-                kpConfArray.add(kpC)
+                val xMdl = if (normalized) rawKx * modelInputSize.first else rawKx
+                val yMdl = if (normalized) rawKy * modelInputSize.second else rawKy
+                mapModelPointInto(xMdl, yMdl, transform, origWidth, origHeight, kp.xy, k * 2)
+                kp.xyn[k * 2] = kp.xy[k * 2] / origWidth
+                kp.xyn[k * 2 + 1] = kp.xy[k * 2 + 1] / origHeight
+                kp.conf[k] = kpC
             }
-
-            detections.add(
-                PoseDetection(
-                    box = Box(0, labelName(0), conf, rectF, normBox),
-                    keypoints = Keypoints(
-                        xyn = kpArray.map { (fx, fy) -> (fx / origWidth) to (fy / origHeight) },
-                        xy = kpArray,
-                        conf = kpConfArray
-                    )
-                )
-            )
+            offered++
         }
-        return detections
+        decodeScratch.finishOrdered(offered, numItemsThreshold)
     }
 
     /** Allocation-free scan of the score column of every output row (pose-tracker diagnostics). */
@@ -533,50 +541,6 @@ class PoseEstimator(
         return (featureCount - keypointStart) / KEYPOINT_FEATURES
     }
 
-    private fun nmsPoseDetections(
-        detections: List<PoseDetection>,
-        iouThreshold: Float
-    ): List<PoseDetection> {
-        val confidenceThreshold = 0.25f  // Hardcoded second-pass threshold
-        val filteredDetections = detections.filter { it.box.conf >= confidenceThreshold }
-
-        if (filteredDetections.size <= 1) {
-            return filteredDetections
-        }
-
-        val sorted = filteredDetections.sortedByDescending { it.box.conf }
-        val picked = mutableListOf<PoseDetection>()
-        val used = BooleanArray(sorted.size)
-
-        for (i in sorted.indices) {
-            if (used[i]) continue
-
-            val d1 = sorted[i]
-            picked.add(d1)
-
-            for (j in i + 1 until sorted.size) {
-                if (used[j]) continue
-                val d2 = sorted[j]
-                if (iou(d1.box.xywh, d2.box.xywh) > iouThreshold) {
-                    used[j] = true
-                }
-            }
-        }
-        return picked
-    }
-
-    private fun iou(a: RectF, b: RectF): Float {
-        val interLeft = max(a.left, b.left)
-        val interTop = max(a.top, b.top)
-        val interRight = min(a.right, b.right)
-        val interBottom = min(a.bottom, b.bottom)
-        val interW = max(0f, interRight - interLeft)
-        val interH = max(0f, interBottom - interTop)
-        val interArea = interW * interH
-        val unionArea = a.width() * a.height() + b.width() * b.height() - interArea
-        return if (unionArea <= 0f) 0f else (interArea / unionArea)
-    }
-
     override fun setConfidenceThreshold(conf: Double) {
         confidenceThreshold = conf.toFloat()
         super.setConfidenceThreshold(conf)
@@ -590,9 +554,4 @@ class PoseEstimator(
     override fun getConfidenceThreshold(): Double {
         return confidenceThreshold.toDouble()
     }
-
-    private data class PoseDetection(
-        val box: Box,
-        val keypoints: Keypoints
-    )
 }

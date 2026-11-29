@@ -14,8 +14,8 @@ internal object YoloResultMapper {
      * Maps every box with the keypoints at the same index, keeping the decoder's order.
      *
      * Upstream fills `Box.xywh` with left, top, right and bottom in image pixels despite its name, and
-     * `Keypoints.xy` with image pixels, so the values are copied as they are (Img space, since the
-     * adapter passes the Img size as the original size).
+     * `Keypoints.xy` with interleaved image pixels (x, y, x, y, ...), so the values are copied as they
+     * are (Img space, since the adapter passes the Img size as the original size).
      *
      * @throws IllegalStateException when the box and keypoint lists differ in size, or a keypoint list has a
      *   different number of coordinates and scores (fail closed, never a guessed pairing).
@@ -37,15 +37,18 @@ internal object YoloResultMapper {
         box: Box,
         keypoints: Keypoints,
     ): PoseDetection {
-        val count = keypoints.xy.size
-        check(count == keypoints.conf.size) {
-            "keypoint list has $count coordinates but ${keypoints.conf.size} scores"
+        val count = keypoints.conf.size
+        check(keypoints.xy.size == count * XY_PER_KEYPOINT) {
+            "keypoint list has ${keypoints.xy.size} coordinates but $count scores"
+        }
+        check(keypoints.xyn.size == keypoints.xy.size) {
+            "keypoint list has ${keypoints.xyn.size} normalized coordinates but ${keypoints.xy.size} image coordinates"
         }
         val xyImg = FloatArray(count * XY_PER_KEYPOINT)
         val scores = FloatArray(count)
         for (k in 0 until count) {
-            xyImg[k * XY_PER_KEYPOINT] = keypoints.xy[k].first
-            xyImg[k * XY_PER_KEYPOINT + 1] = keypoints.xy[k].second
+            xyImg[k * XY_PER_KEYPOINT] = keypoints.xy[k * XY_PER_KEYPOINT]
+            xyImg[k * XY_PER_KEYPOINT + 1] = keypoints.xy[k * XY_PER_KEYPOINT + 1]
             scores[k] = keypoints.conf[k]
         }
         return PoseDetection(

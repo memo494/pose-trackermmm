@@ -39,7 +39,9 @@ object RowCopy {
      *
      * Buffer behaviour: reads are relative `get`s, so [source] position moves during the copy and is
      * restored to its entry value before returning (also on exceptions); the limit and contents are
-     * unchanged. Not thread-safe on the same buffer.
+     * unchanged. When [rowStride] equals one row of pixels (the common tight case) the rows are
+     * contiguous and a single bulk `get` replaces one `get` per row (~1200 rows/frame at half-scale
+     * 1080p). Not thread-safe on the same buffer.
      */
     fun copyRgba(
         source: ByteBuffer,
@@ -59,9 +61,16 @@ object RowCopy {
         // Position moves through Buffer so the call binds to Buffer.position(int) on every JDK/ART level.
         val cursor: Buffer = source
         try {
-            for (row in 0 until heightImg) {
-                cursor.position(start + row * rowStride)
-                source.get(destination, row * rowBytes.toInt(), rowBytes.toInt())
+            if (rowStride.toLong() == rowBytes) {
+                // Tight stride: the rows are contiguous, so one bulk get replaces a get per row. The
+                // bounds check above already proves start + rowBytes * heightImg <= limit, which is
+                // exactly what the bulk get reads from the entry position.
+                source.get(destination)
+            } else {
+                for (row in 0 until heightImg) {
+                    cursor.position(start + row * rowStride)
+                    source.get(destination, row * rowBytes.toInt(), rowBytes.toInt())
+                }
             }
         } finally {
             cursor.position(start)

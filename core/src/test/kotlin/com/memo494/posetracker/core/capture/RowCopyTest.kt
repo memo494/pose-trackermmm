@@ -69,6 +69,58 @@ class RowCopyTest {
     }
 
     @Test
+    fun tightStride_directBuffer_copiesTheWholeBuffer() {
+        // ImageReader planes are direct buffers; the tight-stride fast path is a single bulk get.
+        val tightRow = width * pixelStride
+        val source = ByteBuffer.allocateDirect(tightRow * height)
+        for (i in 0 until tightRow * height) source.put(i, (i + 1).toByte())
+        val destination = ByteArray(width * height * pixelStride)
+
+        val ok = RowCopy.copyRgba(source, width, height, tightRow, pixelStride, destination)
+
+        assertThat(ok).isTrue()
+        assertThat(source.position()).isEqualTo(0)
+        assertThat(destination.toList()).isEqualTo((1..tightRow * height).map { it.toByte() })
+    }
+
+    @Test
+    fun tightStride_directBufferWithOffset_usesPositionAsTheStart() {
+        val tightRow = width * pixelStride
+        val source = ByteBuffer.allocateDirect(tightRow * height + 8)
+        for (i in 0 until tightRow * height + 8) source.put(i, (i + 1).toByte())
+        source.position(8)
+        val destination = ByteArray(width * height * pixelStride)
+
+        val ok = RowCopy.copyRgba(source, width, height, tightRow, pixelStride, destination)
+
+        assertThat(ok).isTrue()
+        assertThat(source.position()).isEqualTo(8)
+        assertThat(destination.toList()).isEqualTo((9..8 + tightRow * height).map { it.toByte() })
+    }
+
+    @Test
+    fun largeTightFrame_copiesEveryRow() {
+        val frameWidth = 640
+        val frameHeight = 480
+        val tightRow = frameWidth * pixelStride
+        val source = ByteBuffer.allocateDirect(tightRow * frameHeight)
+        // Mark every 4096th byte with its block index; the rest stays zero.
+        for (i in 0 until tightRow * frameHeight step 4096) source.put(i, (i / 4096).toByte())
+        val destination = ByteArray(frameWidth * frameHeight * pixelStride)
+
+        val ok = RowCopy.copyRgba(source, frameWidth, frameHeight, tightRow, pixelStride, destination)
+
+        assertThat(ok).isTrue()
+        assertThat(source.position()).isEqualTo(0)
+        assertThat(destination[0]).isEqualTo(0.toByte())
+        assertThat(destination[4096]).isEqualTo(1.toByte())
+        assertThat(destination[4096 * 62]).isEqualTo(62.toByte())
+        assertThat(destination[4096 * 100]).isEqualTo(100.toByte())
+        assertThat(destination[4096 * 299]).isEqualTo(299.toByte())
+        assertThat(destination[tightRow * frameHeight - 1]).isEqualTo(0.toByte())
+    }
+
+    @Test
     fun sourcePosition_isRestoredAndUsedAsTheStart() {
         val source = paddedSource(rowStride * height + 8)
         source.position(8)

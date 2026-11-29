@@ -67,6 +67,18 @@ class LiteRtModel(
     /** Output tensor dimensions, in order (e.g. [[1, 84, 8400]] for detect). Empty entries if a name doesn't resolve. */
     override val outputDims: List<IntArray>
 
+    /**
+     * Reused per-run output list: [run] returns this same list every call, with its entries
+     * replaced (pose-tracker T2). Callers must read the outputs before the next `run()`.
+     */
+    private val outputsList = ArrayList<FloatArray>()
+
+    /**
+     * Per-output INT8 widening scratch, sized from [outputElementCounts]; entries for non-INT8
+     * outputs are empty and unused.
+     */
+    private val widenScratch: Array<FloatArray>
+
     init {
         var prepared: PreparedModel? = null
         var acc = "CPU"
@@ -92,6 +104,11 @@ class LiteRtModel(
         outputElementCounts = prepared.outputElementCounts
         outputDims = prepared.outputDims
         outputTypes = prepared.outputTypes
+        repeat(outputBuffers.size) { outputsList.add(FloatArray(0)) }
+        widenScratch =
+            Array(outputBuffers.size) { i ->
+                if (outputTypes[i] == TensorType.ElementType.INT8) FloatArray(outputElementCounts[i]) else FloatArray(0)
+            }
 
         Log.i(
             tag,
@@ -194,12 +211,40 @@ class LiteRtModel(
     /**
      * Run inference: write [input] floats in the model's native layout into the first input buffer, run, and return
      * each output as a flat float array.
+     *
+     * Allocation: returns the same [outputsList] every call (entries replaced, no list allocation).
+     * The float outputs themselves are fresh arrays per call: LiteRT 2.3.2 `TensorBuffer` has no
+     * read-into API (verified against the real `litert-api` 2.3.2 AAR: only `readFloat()`/`readInt()`/
+     * `readInt8()`/`readLong()` returning new arrays), so the `readFloat()` array per output per
+     * frame is irreducible with the bundled runtime. The INT8 widening writes into reused scratch.
      */
     override fun run(input: FloatArray): List<FloatArray> {
         inputBuffers[0].writeFloat(input)
         model.run(inputBuffers, outputBuffers)
-        return List(outputBuffers.size) { readAsFloats(outputBuffers[it], outputTypes[it]) }
+        for (i in outputBuffers.indices) {
+            outputsList[i] = readInto(outputBuffers[i], outputTypes[i], i)
+        }
+        return outputsList
     }
+
+    /**
+     * Per-frame read of one output buffer: like [readAsFloats], but the INT8 widening writes into the
+     * per-output [widenScratch] instead of allocating. A size mismatch (the model's output shape
+     * changed after warmup, which cannot happen for a fixed compiled model) falls back to a fresh
+     * array rather than failing the frame.
+     */
+    private fun readInto(
+        buffer: TensorBuffer,
+        type: TensorType.ElementType?,
+        outputIndex: Int,
+    ): FloatArray =
+        if (type == TensorType.ElementType.INT8) {
+            val bytes = buffer.readInt8()
+            val scratch = widenScratch[outputIndex]
+            if (bytes.size == scratch.size) widenIntoFloats(bytes, scratch) else widenToFloats(bytes)
+        } else {
+            readAsFloats(buffer, type)
+        }
 
     /**
      * Read a tensor buffer as floats; integer outputs (e.g. semantic class maps) are widened. Dispatch on the

@@ -32,7 +32,18 @@ class YoloResultMapperTest {
     private fun keypoints(
         xy: List<Pair<Float, Float>>,
         conf: List<Float>,
-    ): Keypoints = Keypoints(xyn = xy, xy = xy, conf = conf)
+    ): Keypoints {
+        // Interleaved image coordinates, like the estimator's pooled scratch fills them.
+        val xyArray = FloatArray(xy.size * 2)
+        val xynArray = FloatArray(xy.size * 2)
+        for ((k, point) in xy.withIndex()) {
+            xyArray[k * 2] = point.first
+            xyArray[k * 2 + 1] = point.second
+            xynArray[k * 2] = point.first / ORIG_WIDTH
+            xynArray[k * 2 + 1] = point.second / ORIG_HEIGHT
+        }
+        return Keypoints(xyn = xynArray, xy = xyArray, conf = conf.toFloatArray())
+    }
 
     private fun result(
         boxes: List<Box>,

@@ -5,7 +5,9 @@ import com.ultralytics.yolo.ImageUtils
 import com.ultralytics.yolo.YOLOUtils
 import com.ultralytics.yolo.classColor
 import com.ultralytics.yolo.labelTextColor
+import com.ultralytics.yolo.widenIntoFloats
 import com.ultralytics.yolo.widenToFloats
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 /**
@@ -35,6 +37,23 @@ class VendoredHelpersTest {
     fun widenToFloatsTreatsBytesAsUnsigned() {
         val widened = widenToFloats(byteArrayOf(0, 127, -128, -1))
         assertThat(widened.toList()).containsExactly(0f, 127f, 128f, 255f).inOrder()
+    }
+
+    @Test
+    fun widenIntoFloatsWritesUnsignedBytesIntoTheGivenArray() {
+        val out = FloatArray(4)
+
+        val returned = widenIntoFloats(byteArrayOf(0, 127, -128, -1), out)
+
+        assertThat(returned).isSameInstanceAs(out)
+        assertThat(out.toList()).containsExactly(0f, 127f, 128f, 255f).inOrder()
+    }
+
+    @Test
+    fun widenIntoFloatsRejectsAnArrayOfTheWrongSize() {
+        assertThrows(IllegalArgumentException::class.java) {
+            widenIntoFloats(byteArrayOf(1, 2, 3), FloatArray(2))
+        }
     }
 
     @Test

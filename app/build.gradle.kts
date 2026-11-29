@@ -24,6 +24,18 @@ plugins {
 val ciRunNumber = (System.getenv("GITHUB_RUN_NUMBER") ?: "0").toInt()
 val gitShaShort = (System.getenv("GITHUB_SHA") ?: "local").take(7)
 
+// Release signing (ARCHITECTURE §10): the upload key lives in CI Secrets and is passed via
+// environment variables. A release build without them FAILS LOUDLY — it never falls back to
+// the debug key, so a debug-signed "release" can never be published by accident.
+val releaseKeystoreFile = System.getenv("RELEASE_KEYSTORE_FILE")?.takeIf { it.isNotBlank() }
+val releaseKeystorePassword = System.getenv("RELEASE_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+val releaseKeyAlias = System.getenv("RELEASE_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+val releaseKeyPassword = System.getenv("RELEASE_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+val hasReleaseSigning =
+    releaseKeystoreFile != null && releaseKeystorePassword != null &&
+    releaseKeyAlias != null && releaseKeyPassword != null &&
+    File(releaseKeystoreFile).isFile
+
 // Packages the committed model files as assets (M0b T4b). Verifies every file listed in
 // model/model_info.json against its sha256 first, so a damaged or hand-edited model fails the build with
 // a clear message instead of failing on the phone. Only the listed .tflite files and model_info.json are
@@ -121,13 +133,22 @@ android {
     }
 
     signingConfigs {
-        // Debug-only key, committed on purpose (ARCHITECTURE §10): every APK installs over the
-        // previous one with no secrets setup. A real release key goes in CI Secrets later.
+        // Debug-only key, committed on purpose (ARCHITECTURE §10): every debug APK installs
+        // over the previous one with no secrets setup. It must never sign a release build.
         getByName("debug") {
             storeFile = rootProject.file("signing/debug.keystore")
             storePassword = "android"
             keyAlias = "androiddebugkey"
             keyPassword = "android"
+        }
+        if (hasReleaseSigning) {
+            create("release") {
+                // Non-null here: hasReleaseSigning is true only when all four are set.
+                storeFile = File(releaseKeystoreFile!!)
+                storePassword = releaseKeystorePassword!!
+                keyAlias = releaseKeyAlias!!
+                keyPassword = releaseKeyPassword!!
+            }
         }
     }
 
@@ -137,7 +158,11 @@ android {
         }
         getByName("release") {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug") // debug-signed until a release key exists
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+            // No else branch: without a release key the build fails loudly in
+            // validateSigningRelease (below) instead of falling back to debug signing.
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -153,6 +178,24 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+// Fail loudly if a release build is attempted without the upload key (ARCHITECTURE §10).
+// validateSigningRelease runs first in a release build, so the error fires before any
+// packaging work; packageRelease/Bundle are belt-and-braces in case AGP ever skips validation.
+tasks.matching {
+    it.name == "validateSigningRelease" || it.name == "packageRelease" || it.name == "packageReleaseBundle"
+}.configureEach {
+    doFirst {
+        if (!hasReleaseSigning) {
+            throw GradleException(
+                "Release signing is not configured: set RELEASE_KEYSTORE_FILE, " +
+                    "RELEASE_KEYSTORE_PASSWORD, RELEASE_KEY_ALIAS and RELEASE_KEY_PASSWORD " +
+                    "(GitHub Secrets on CI — see docs/RELEASE_SIGNING.md). " +
+                    "Release builds never fall back to debug signing.",
+            )
+        }
     }
 }
 

@@ -48,6 +48,19 @@ interface InferenceModel {
 internal fun widenToFloats(bytes: ByteArray): FloatArray =
     FloatArray(bytes.size) { i -> (bytes[i].toInt() and 0xFF).toFloat() }
 
+/**
+ * Allocation-free form of [widenToFloats]: writes the unsigned 8-bit values into [out] and returns
+ * it. [out] must hold exactly `bytes.size` values; throws `IllegalArgumentException` otherwise
+ * (fail closed: a mismatch means the model's output shape changed between warmup and run).
+ */
+internal fun widenIntoFloats(bytes: ByteArray, out: FloatArray): FloatArray {
+    require(bytes.size == out.size) {
+        "widen target has ${out.size} values, expected ${bytes.size}"
+    }
+    for (i in bytes.indices) out[i] = (bytes[i].toInt() and 0xFF).toFloat()
+    return out
+}
+
 interface Predictor {
     /**
      * Predict method for processing a bitmap
@@ -120,13 +133,19 @@ abstract class BasePredictor : Predictor {
         }
     }
 
-    protected data class FrameTiming(
-        val speedMs: Double,
-        val fps: Double,
-        val preMs: Double,
-        val inferenceMs: Double,
-        val postMs: Double,
+    /**
+     * Per-frame timing. One reused instance, filled by [finishTiming] (no per-frame allocation);
+     * callers must read the fields before the next `predict()`.
+     */
+    protected class FrameTiming(
+        var speedMs: Double = 0.0,
+        var fps: Double = 0.0,
+        var preMs: Double = 0.0,
+        var inferenceMs: Double = 0.0,
+        var postMs: Double = 0.0,
     )
+
+    private val timingScratch = FrameTiming()
 
     /** Finalize per-frame timing. [preEnd] and [inferEnd] are nanoTime stamps after preprocessing and inference. */
     protected fun finishTiming(preEnd: Long, inferEnd: Long): FrameTiming {
@@ -135,13 +154,12 @@ abstract class BasePredictor : Predictor {
         t2 = 0.05 * dtMs + 0.95 * t2
         t4 = 0.05 * ((now - t3) / 1e9) + 0.95 * t4
         t3 = now
-        return FrameTiming(
-            speedMs = dtMs,
-            fps = if (t4 > 0.0) 1.0 / t4 else 0.0,
-            preMs = (preEnd - t0) / 1_000_000.0,
-            inferenceMs = (inferEnd - preEnd) / 1_000_000.0,
-            postMs = (now - inferEnd) / 1_000_000.0,
-        )
+        timingScratch.speedMs = dtMs
+        timingScratch.fps = if (t4 > 0.0) 1.0 / t4 else 0.0
+        timingScratch.preMs = (preEnd - t0) / 1_000_000.0
+        timingScratch.inferenceMs = (inferEnd - preEnd) / 1_000_000.0
+        timingScratch.postMs = (now - inferEnd) / 1_000_000.0
+        return timingScratch
     }
 
     protected fun labelName(index: Int): String {
